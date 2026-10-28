@@ -55,6 +55,7 @@
 
 #include "colorlabelsmanager.h"
 #include "filteredview.h"
+#include "frozencolumns.h"
 #include "iconloader.h"
 #include "linetypes.h"
 #include "loadingstatus.h"
@@ -110,6 +111,12 @@ class CrawlerWidget : public QSplitter,
 
     bool isTextWrapEnabled() const;
 
+    bool isMainFrozenColumnsEnabled() const;
+    bool isFilteredFrozenColumnsEnabled() const;
+
+    // Restore the frozen columns remembered for this file
+    void setFilePath( const QString& path );
+
     void registerShortcuts();
 
   public Q_SLOTS:
@@ -126,6 +133,9 @@ class CrawlerWidget : public QSplitter,
 
     // Instructs the widget to reconfigure itself because Config() has changed.
     void applyConfiguration();
+
+    void setMainFrozenColumns( bool enabled );
+    void setFilteredFrozenColumns( bool enabled );
 
   public:
     template <class T>
@@ -163,6 +173,8 @@ class CrawlerWidget : public QSplitter,
     void textWrapSet( bool checked );
     // Sent up to the MainWindow to enable/disable the follow mode
     void followModeChanged( bool follow );
+    // Sent up to the MainWindow when the frozen columns are enabled/disabled
+    void frozenColumnsChanged( bool mainEnabled, bool filteredEnabled );
     // Sent up when the current line number is updated
     void newSelection( LineNumber startLine, LinesCount nLines, LineColumn startCol,
                        LineLength nSymbols );
@@ -349,6 +361,10 @@ class CrawlerWidget : public QSplitter,
 
     void saveSplitterSizes() const;
 
+    void applyFrozenColumns( AbstractLogView* view, const FrozenColumns::ViewState& state ) const;
+    void applyFilteredFrozenColumns() const;
+    void saveFrozenColumns();
+
     void changeFontSize( bool increase );
 
     // Palette for error notification (yellow background)
@@ -396,6 +412,10 @@ class CrawlerWidget : public QSplitter,
     QToolButton* searchRefreshButton_;
 
     std::map<QString, QShortcut*> shortcuts_;
+
+    // Path of the file, used to remember the frozen columns
+    QString filePath_;
+    FrozenColumns::FileState frozenColumns_;
 
     // Default palette to be remembered
     QPalette searchInfoLineDefaultPalette_;

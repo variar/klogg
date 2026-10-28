@@ -209,6 +209,67 @@ bool CrawlerWidget::isTextWrapEnabled() const
     return logMainView_->isTextWrapEnabled();
 }
 
+bool CrawlerWidget::isMainFrozenColumnsEnabled() const
+{
+    return frozenColumns_.main.enabled;
+}
+
+bool CrawlerWidget::isFilteredFrozenColumnsEnabled() const
+{
+    return frozenColumns_.filtered.enabled;
+}
+
+void CrawlerWidget::setFilePath( const QString& path )
+{
+    filePath_ = path;
+    frozenColumns_ = FrozenColumns::getSynced().fileState( filePath_ );
+
+    applyFrozenColumns( logMainView_, frozenColumns_.main );
+    applyFilteredFrozenColumns();
+    Q_EMIT frozenColumnsChanged( frozenColumns_.main.enabled, frozenColumns_.filtered.enabled );
+}
+
+void CrawlerWidget::setMainFrozenColumns( bool enabled )
+{
+    frozenColumns_.main.enabled = enabled;
+    applyFrozenColumns( logMainView_, frozenColumns_.main );
+    saveFrozenColumns();
+}
+
+void CrawlerWidget::setFilteredFrozenColumns( bool enabled )
+{
+    frozenColumns_.filtered.enabled = enabled;
+    applyFilteredFrozenColumns();
+    saveFrozenColumns();
+}
+
+void CrawlerWidget::applyFrozenColumns( AbstractLogView* view,
+                                        const FrozenColumns::ViewState& state ) const
+{
+    view->setFrozenColumns( state.enabled, LineColumn{ state.column } );
+}
+
+// All the filtered views of the file share the same frozen columns
+void CrawlerWidget::applyFilteredFrozenColumns() const
+{
+    for ( auto i = 0; i < tabbedFilteredView_->count(); ++i ) {
+        if ( auto view = qobject_cast<FilteredView*>( tabbedFilteredView_->widget( i ) ) ) {
+            applyFrozenColumns( view, frozenColumns_.filtered );
+        }
+    }
+}
+
+void CrawlerWidget::saveFrozenColumns()
+{
+    if ( filePath_.isEmpty() ) {
+        return;
+    }
+
+    auto& frozenColumns = FrozenColumns::getSynced();
+    frozenColumns.setFileState( filePath_, frozenColumns_ );
+    frozenColumns.save();
+}
+
 void CrawlerWidget::reloadPredefinedFilters() const
 {
     predefinedFilters_->populatePredefinedFilters();
@@ -1230,6 +1291,15 @@ void CrawlerWidget::setup()
 
     connect( this, &CrawlerWidget::textWrapSet, logMainView_, &LogMainView::textWrapSet );
 
+    connect( logMainView_, &LogMainView::frozenColumnsChanged, this,
+             [ this ]( bool enabled, LineColumn column ) {
+                 frozenColumns_.main
+                     = { enabled, type_safe::narrow_cast<int>( column.get() ) };
+                 saveFrozenColumns();
+                 Q_EMIT frozenColumnsChanged( frozenColumns_.main.enabled,
+                                              frozenColumns_.filtered.enabled );
+             } );
+
     // Detect activity in the views
     connect( logMainView_, &LogMainView::activity, this, &CrawlerWidget::activityDetected );
 
@@ -1392,6 +1462,17 @@ void CrawlerWidget::connectAllFilteredViewSlots( FilteredView* view )
     connect( view, &FilteredView::followModeChanged, this, &CrawlerWidget::followModeChanged );
 
     connect( this, &CrawlerWidget::textWrapSet, view, &FilteredView::textWrapSet );
+
+    applyFrozenColumns( view, frozenColumns_.filtered );
+    connect( view, &FilteredView::frozenColumnsChanged, this,
+             [ this ]( bool enabled, LineColumn column ) {
+                 frozenColumns_.filtered
+                     = { enabled, type_safe::narrow_cast<int>( column.get() ) };
+                 applyFilteredFrozenColumns();
+                 saveFrozenColumns();
+                 Q_EMIT frozenColumnsChanged( frozenColumns_.main.enabled,
+                                              frozenColumns_.filtered.enabled );
+             } );
 
     connect( view, &FilteredView::activity, this, &CrawlerWidget::activityDetected );
 

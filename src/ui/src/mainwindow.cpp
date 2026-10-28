@@ -156,6 +156,10 @@ MainWindow::MainWindow( WindowSession session )
     // Send actions to the crawlerwidget
     signalMux_.connect( this, SIGNAL( followSet( bool ) ), SIGNAL( followSet( bool ) ) );
     signalMux_.connect( this, SIGNAL( textWrapSet( bool ) ), SIGNAL( textWrapSet( bool ) ) );
+    signalMux_.connect( this, SIGNAL( mainFrozenColumnsSet( bool ) ),
+                        SLOT( setMainFrozenColumns( bool ) ) );
+    signalMux_.connect( this, SIGNAL( filteredFrozenColumnsSet( bool ) ),
+                        SLOT( setFilteredFrozenColumns( bool ) ) );
     signalMux_.connect( this, SIGNAL( optionsChanged() ), SLOT( applyConfiguration() ) );
     signalMux_.connect( this, SIGNAL( enteringQuickFind() ), SLOT( enteringQuickFind() ) );
     signalMux_.connect( &quickFindWidget_, SIGNAL( close() ), SLOT( exitingQuickFind() ) );
@@ -163,6 +167,8 @@ MainWindow::MainWindow( WindowSession session )
     // Actions from the CrawlerWidget
     signalMux_.connect( SIGNAL( followModeChanged( bool ) ), this,
                         SLOT( changeFollowMode( bool ) ) );
+    signalMux_.connect( SIGNAL( frozenColumnsChanged( bool, bool ) ), this,
+                        SLOT( changeFrozenColumns( bool, bool ) ) );
     signalMux_.connect(
         SIGNAL( newSelection( LineNumber, LinesCount, LineColumn, LineLength ) ), this,
         SLOT( lineNumberHandler( LineNumber, LinesCount, LineColumn, LineLength ) ) );
@@ -258,6 +264,7 @@ void MainWindow::reloadSession()
         auto* crawler_widget = static_cast<CrawlerWidget*>( open_file.second );
 
         if ( crawler_widget ) {
+            crawler_widget->setFilePath( file_name );
             mainTabWidget_.addCrawler( crawler_widget, file_name );
 
             if ( followFileOnLoad ) {
@@ -367,6 +374,8 @@ void MainWindow::reTranslateUI()
 
     followAction->setText( transAction( action::followText ) );
     textWrapAction->setText( transAction( action::wrapText ) );
+    frozenColumnsInMainAction->setText( transAction( action::frozenColumnsInMainText ) );
+    frozenColumnsInFilteredAction->setText( transAction( action::frozenColumnsInFilteredText ) );
     reloadAction->setText( transAction( action::reloadText ) );
     stopAction->setText( transAction( action::stopText ) );
 
@@ -572,6 +581,22 @@ void MainWindow::createActions()
     textWrapAction->setCheckable( true );
     textWrapAction->setEnabled( true );
     connect( textWrapAction, &QAction::toggled, this, &MainWindow::textWrapSet );
+
+    // Frozen columns are not used while the text is wrapped
+    frozenColumnsInMainAction = new QAction( tr( action::frozenColumnsInMainText ), this );
+    frozenColumnsInMainAction->setCheckable( true );
+    connect( frozenColumnsInMainAction, &QAction::toggled, this,
+             &MainWindow::mainFrozenColumnsSet );
+
+    frozenColumnsInFilteredAction = new QAction( tr( action::frozenColumnsInFilteredText ), this );
+    frozenColumnsInFilteredAction->setCheckable( true );
+    connect( frozenColumnsInFilteredAction, &QAction::toggled, this,
+             &MainWindow::filteredFrozenColumnsSet );
+
+    connect( textWrapAction, &QAction::toggled, this, [ this ]( bool checked ) {
+        frozenColumnsInMainAction->setEnabled( !checked );
+        frozenColumnsInFilteredAction->setEnabled( !checked );
+    } );
 
     reloadAction = new QAction( tr( action::reloadText ), this );
     signalMux_.connect( reloadAction, SIGNAL( triggered() ), SLOT( reload() ) );
@@ -791,6 +816,8 @@ void MainWindow::createMenus()
     viewMenu->addAction( lineNumbersVisibleInFilteredAction );
     viewMenu->addSeparator();
     viewMenu->addAction( textWrapAction );
+    viewMenu->addAction( frozenColumnsInMainAction );
+    viewMenu->addAction( frozenColumnsInFilteredAction );
     viewMenu->addSeparator();
     viewMenu->addAction( followAction );
     viewMenu->addSeparator();
@@ -1325,6 +1352,15 @@ void MainWindow::changeFollowMode( bool follow )
     followAction->setChecked( follow );
 }
 
+void MainWindow::changeFrozenColumns( bool mainEnabled, bool filteredEnabled )
+{
+    // Only reflect the document state, the document already applied it
+    const QSignalBlocker mainBlocker( frozenColumnsInMainAction );
+    const QSignalBlocker filteredBlocker( frozenColumnsInFilteredAction );
+    frozenColumnsInMainAction->setChecked( mainEnabled );
+    frozenColumnsInFilteredAction->setChecked( filteredEnabled );
+}
+
 void MainWindow::lineNumberHandler( LineNumber startLine, LinesCount nLines, LineColumn startCol,
                                     LineLength nSymbols )
 {
@@ -1778,6 +1814,7 @@ bool MainWindow::loadFile( const QString& fileName, bool followFile )
             // tab during loading. (maybe FIXME)
             // mainTabWidget_.setEnabled( false );
 
+            crawler_widget->setFilePath( fileName );
             int index = mainTabWidget_.addCrawler( crawler_widget, fileName );
 
             // Setting the new tab, the user will see a blank page for the duration
@@ -1905,6 +1942,8 @@ void MainWindow::updateMenuBarFromDocument( const CrawlerWidget* crawler )
 
     followAction->setChecked( crawler->isFollowEnabled() );
     textWrapAction->setChecked( crawler->isTextWrapEnabled() );
+    changeFrozenColumns( crawler->isMainFrozenColumnsEnabled(),
+                         crawler->isFilteredFrozenColumnsEnabled() );
 }
 
 // Update the top info line from the session
