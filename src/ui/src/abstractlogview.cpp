@@ -471,7 +471,13 @@ void AbstractLogView::mousePressEvent( QMouseEvent* mouseEvent )
 {
     auto line = convertCoordToLine( mouseEvent->pos().y() );
 
-    if ( mouseEvent->button() == Qt::LeftButton ) {
+    if ( mouseEvent->button() == Qt::LeftButton
+         && isOverFrozenSeparator( mouseEvent->pos().x() ) ) {
+        // Start moving the frozen columns separator
+        frozenSeparatorDragged_ = true;
+        frozenColumnBeforeDrag_ = frozenColumn_;
+    }
+    else if ( mouseEvent->button() == Qt::LeftButton ) {
         // Invalidate our cache
         textAreaCache_.invalid_ = true;
 
@@ -550,6 +556,9 @@ void AbstractLogView::mousePressEvent( QMouseEvent* mouseEvent )
             }
         }
         markAction_->setText( hasUnmarkedLines ? tr( "&Mark" ) : tr( "Unmark" ) );
+
+        freezeColumnsAction_->setChecked( frozenColumnsEnabled_ );
+        freezeColumnsAction_->setEnabled( !useTextWrap_ );
 
         if ( selection_.isPortion() ) {
             findNextAction_->setEnabled( true );
@@ -633,6 +642,33 @@ void AbstractLogView::mousePressEvent( QMouseEvent* mouseEvent )
 
 void AbstractLogView::mouseMoveEvent( QMouseEvent* mouseEvent )
 {
+    if ( frozenSeparatorDragged_ ) {
+        const auto maxFrozenCols = std::max(
+            getNbVisibleCols().get() - LineLength::UnderlyingType{ MinScrollableColumns },
+            LineLength::UnderlyingType{ 0 } );
+        const auto column = static_cast<LineColumn::UnderlyingType>( std::lround(
+            static_cast<double>( mouseEvent->pos().x() - leftMarginPx_ ) / charWidth_ ) );
+        const auto newFrozenColumn = LineColumn{ std::clamp(
+            column, LineColumn::UnderlyingType{ 0 },
+            static_cast<LineColumn::UnderlyingType>( maxFrozenCols ) ) };
+
+        if ( newFrozenColumn != frozenColumn_ ) {
+            frozenColumn_ = newFrozenColumn;
+            updateScrollBars();
+            forceRefresh();
+        }
+        return;
+    }
+
+    if ( !selectionStarted_ && !markingClickInitiated_ ) {
+        if ( isOverFrozenSeparator( mouseEvent->pos().x() ) ) {
+            viewport()->setCursor( Qt::SplitHCursor );
+        }
+        else {
+            viewport()->unsetCursor();
+        }
+    }
+
     // Selection implementation
     if ( selectionStarted_ ) {
         // Invalidate our cache
@@ -691,7 +727,13 @@ void AbstractLogView::mouseMoveEvent( QMouseEvent* mouseEvent )
 
 void AbstractLogView::mouseReleaseEvent( QMouseEvent* mouseEvent )
 {
-    if ( markingClickInitiated_ ) {
+    if ( frozenSeparatorDragged_ ) {
+        frozenSeparatorDragged_ = false;
+        if ( frozenColumn_ != frozenColumnBeforeDrag_ ) {
+            Q_EMIT frozenColumnsChanged( frozenColumnsEnabled_, frozenColumn_ );
+        }
+    }
+    else if ( markingClickInitiated_ ) {
         markingClickInitiated_ = false;
         const auto line = convertCoordToLine( mouseEvent->pos().y() );
         if ( line.has_value() && line == markingClickLine_ ) {
@@ -711,7 +753,8 @@ void AbstractLogView::mouseReleaseEvent( QMouseEvent* mouseEvent )
 
 void AbstractLogView::mouseDoubleClickEvent( QMouseEvent* mouseEvent )
 {
-    if ( mouseEvent->button() == Qt::LeftButton ) {
+    if ( mouseEvent->button() == Qt::LeftButton
+         && !isOverFrozenSeparator( mouseEvent->pos().x() ) ) {
         // Invalidate our cache
         textAreaCache_.invalid_ = true;
 
@@ -1293,6 +1336,9 @@ void AbstractLogView::followSet( bool checked )
 void AbstractLogView::textWrapSet( bool checked )
 {
     useTextWrap_ = checked;
+    if ( useTextWrap_ ) {
+        viewport()->unsetCursor();
+    }
     updateScrollBars();
     forceRefresh();
 }
@@ -1721,6 +1767,18 @@ void AbstractLogView::setLineNumbersVisible( bool lineNumbersVisible )
     lineNumbersVisible_ = lineNumbersVisible;
 }
 
+void AbstractLogView::setFrozenColumns( bool enabled, LineColumn column )
+{
+    frozenColumnsEnabled_ = enabled;
+    frozenColumn_ = std::max( column, 0_lcol );
+    freezeColumnsAction_->setChecked( enabled );
+    if ( !enabled ) {
+        viewport()->unsetCursor();
+    }
+    updateScrollBars();
+    forceRefresh();
+}
+
 void AbstractLogView::forceRefresh()
 {
     // Invalidate our cache
@@ -1752,6 +1810,78 @@ LineLength AbstractLogView::getNbVisibleCols() const
 {
     const auto scrollBarWidth = verticalScrollBar()->isVisible() ? verticalScrollBar()->width() : 0;
     return LineLength{ ( viewport()->width() - leftMarginPx_ - scrollBarWidth ) / charWidth_ + 1 };
+}
+
+bool AbstractLogView::isFreezeActive() const
+{
+    return frozenColumnsEnabled_ && !useTextWrap_;
+}
+
+// Returns the number of frozen columns, limited so that some
+// scrollable columns are always visible
+LineLength AbstractLogView::getNbFrozenCols() const
+{
+    if ( !isFreezeActive() ) {
+        return 0_length;
+    }
+
+    const auto maxFrozenCols = std::max( getNbVisibleCols().get() - MinScrollableColumns,
+                                         LineLength::UnderlyingType{ 0 } );
+    return LineLength{ std::min( frozenColumn_.get(), maxFrozenCols ) };
+}
+
+// Returns how many of the first columns of this line fit in the frozen area.
+// Wide characters (or a proportional font) can make the frozen columns wider
+// than the frozen area: the columns which do not fit are shown in the
+// scrollable part instead, so that no character is hidden.
+LineLength AbstractLogView::getNbFrozenColsInLine( QStringView line ) const
+{
+    const auto nbFrozenCols = getNbFrozenCols();
+    const auto maxCols = std::min( nbFrozenCols.get(),
+                                   static_cast<LineLength::UnderlyingType>( line.size() ) );
+    const int frozenWidthPx = static_cast<int>( nbFrozenCols.get() ) * charWidth_;
+
+    const auto fits = [ this, &line, frozenWidthPx ]( LineLength::UnderlyingType nbCols ) {
+        return textWidth( pixmapFontMetrics_, line.left( static_cast<qsizetype>( nbCols ) ) )
+               <= frozenWidthPx;
+    };
+
+    if ( fits( maxCols ) ) {
+        // The usual case: the whole frozen part fits
+        return maxCols < nbFrozenCols.get() ? nbFrozenCols : LineLength{ maxCols };
+    }
+
+    // Largest number of columns which fit
+    LineLength::UnderlyingType low = 0;
+    LineLength::UnderlyingType high = maxCols;
+    while ( high - low > 1 ) {
+        const auto middle = low + ( high - low ) / 2;
+        if ( fits( middle ) ) {
+            low = middle;
+        }
+        else {
+            high = middle;
+        }
+    }
+
+    // Do not split a surrogate pair
+    if ( low > 0 && line.at( static_cast<qsizetype>( low - 1 ) ).isHighSurrogate() ) {
+        --low;
+    }
+
+    return LineLength{ low };
+}
+
+// Position in pixels of the separator between frozen and scrollable columns
+int AbstractLogView::frozenSeparatorPosX() const
+{
+    return leftMarginPx_ + static_cast<int>( getNbFrozenCols().get() ) * charWidth_;
+}
+
+bool AbstractLogView::isOverFrozenSeparator( int xPos ) const
+{
+    return isFreezeActive()
+           && std::abs( xPos - frozenSeparatorPosX() ) <= FrozenSeparatorGrabDistance;
 }
 
 // Converts the mouse x, y coordinates to the line number in the file
@@ -1796,9 +1926,17 @@ FilePosition AbstractLogView::convertCoordToFilePos( const QPoint& pos ) const
         return FilePosition{ clampedLineIndex, 0_lcol };
     }
 
+    // With frozen columns the text is split in two parts, find the one under the mouse
+    const auto nbFrozenCols = getNbFrozenColsInLine( lineText );
+    const bool isInFrozenPart = getNbFrozenCols() > 0_length && pos.x() < frozenSeparatorPosX();
+    const auto partFirstColumn
+        = isInFrozenPart ? 0_lcol : LineColumn{ nbFrozenCols.get() } + LineLength{ firstCol_.get() };
+    const auto partStartPosX = isInFrozenPart ? leftMarginPx_ : frozenSeparatorPosX();
+    const auto partNbCols = isInFrozenPart ? nbFrozenCols : getNbVisibleCols() - nbFrozenCols;
+
     const WrappedString::WrappedStringPart visibleText
         = useTextWrap_ ? wrappedString.wrappedLine( wrappedLineIndex )
-                       : lineText.mid( firstCol_.get(), getNbVisibleCols().get() );
+                       : lineText.mid( partFirstColumn.get(), partNbCols.get() );
 
     klogg::vector<LineColumn> possibleColumns( static_cast<size_t>( visibleText.size() ) );
     klogg::vector<int> columnsWidth( static_cast<size_t>( visibleText.size() ), -1 );
@@ -1806,11 +1944,11 @@ FilePosition AbstractLogView::convertCoordToFilePos( const QPoint& pos ) const
 
     const auto columnIt = std::lower_bound(
         possibleColumns.cbegin(), possibleColumns.cend(), pos,
-        [ this, &visibleText, &columnsWidth ]( LineColumn c, const QPoint& p ) {
+        [ this, &visibleText, &columnsWidth, partStartPosX ]( LineColumn c, const QPoint& p ) {
             const size_t columnIndex = static_cast<size_t>( c.get() );
             if ( columnsWidth[ columnIndex ] == -1 ) {
                 columnsWidth[ columnIndex ]
-                    = textWidth( pixmapFontMetrics_, visibleText.left( c.get() ) ) + leftMarginPx_;
+                    = textWidth( pixmapFontMetrics_, visibleText.left( c.get() ) ) + partStartPosX;
             }
 
             return columnsWidth[ columnIndex ] < p.x();
@@ -1827,7 +1965,7 @@ FilePosition AbstractLogView::convertCoordToFilePos( const QPoint& pos ) const
         }
     }
     else {
-        column += LineLength{ firstCol_.get() };
+        column += LineLength{ partFirstColumn.get() };
     }
 
     const auto maxColumn
@@ -2078,6 +2216,15 @@ void AbstractLogView::createMenu()
     connect( saveDefaultSplitterSizesAction_, &QAction::triggered, this,
              [ this ]( auto ) { Q_EMIT saveDefaultSplitterSizes(); } );
 
+    freezeColumnsAction_ = new QAction( tr( "Freeze columns" ), this );
+    freezeColumnsAction_->setCheckable( true );
+    freezeColumnsAction_->setStatusTip(
+        tr( "Keep the start of the lines visible while scrolling horizontally" ) );
+    connect( freezeColumnsAction_, &QAction::triggered, this, [ this ]( bool checked ) {
+        setFrozenColumns( checked, frozenColumn_ );
+        Q_EMIT frozenColumnsChanged( frozenColumnsEnabled_, frozenColumn_ );
+    } );
+
     sendToScratchpadAction_ = new QAction( tr( "Send to scratchpad" ), this );
     connect( sendToScratchpadAction_, &QAction::triggered, this,
              [ this ]( auto ) { Q_EMIT sendSelectionToScratchpad(); } );
@@ -2112,6 +2259,8 @@ void AbstractLogView::createMenu()
     popupMenu_->addSeparator();
     popupMenu_->addAction( setSelectionStartAction_ );
     popupMenu_->addAction( setSelectionEndAction_ );
+    popupMenu_->addSeparator();
+    popupMenu_->addAction( freezeColumnsAction_ );
     popupMenu_->addSeparator();
     popupMenu_->addAction( saveDefaultSplitterSizesAction_ );
     popupMenu_->addAction( saveToFileAction_ );
@@ -2191,9 +2340,13 @@ void AbstractLogView::updateScrollBars()
     hScrollMaxValue
         = std::min( hScrollMaxValue, static_cast<int64_t>( std::numeric_limits<int>::max() ) );
 
+    // The frozen columns are always visible, so the range stays the same
+    // but only the remaining columns are scrolled by a page.
+    const auto scrollableColumns = visibleColumns - getNbFrozenCols();
+
     horizontalScrollBar()->setRange( 0, type_safe::narrow_cast<int>( hScrollMaxValue ) );
     horizontalScrollBar()->setPageStep(
-        type_safe::narrow_cast<int>( visibleColumns.get() * 7 / 8 ) );
+        type_safe::narrow_cast<int>( scrollableColumns.get() * 7 / 8 ) );
 }
 
 void AbstractLogView::drawTextArea( QPaintDevice* paintDevice )
@@ -2451,60 +2604,93 @@ void AbstractLogView::drawTextArea( QPaintDevice* paintDevice )
         painter->fillRect( xPos - ContentMarginWidth, yPos, viewport()->width(), finalLineHeight,
                            backColor );
 
-        LineDrawer lineDrawer( backColor );
-        const auto firstVisibleColumn = std::clamp( useTextWrap_ ? 0_lcol : firstCol_, 0_lcol,
-                                                    LineColumn{ klogg::isize( expandedLine ) } );
-        const auto lastVisibleColumn
-            = useTextWrap_ ? LineColumn{ klogg::isize( expandedLine ) } : firstCol_ + nbVisibleCols;
-        allHighlights.clamp( firstVisibleColumn, lastVisibleColumn );
+        // Build the coloured chunks for the columns from firstColumn to lastColumn
+        const auto fillLineDrawer = [ & ]( LineDrawer& lineDrawer, HighlightedMatchRanges highlights,
+                                           LineColumn firstColumn, LineColumn lastColumn ) {
+            const auto firstVisibleColumn = std::clamp( useTextWrap_ ? 0_lcol : firstColumn, 0_lcol,
+                                                        LineColumn{ klogg::isize( expandedLine ) } );
+            const auto lastVisibleColumn
+                = useTextWrap_ ? LineColumn{ klogg::isize( expandedLine ) } : lastColumn;
+            highlights.clamp( firstVisibleColumn, lastVisibleColumn );
 
-        if ( !allHighlights.empty() && !expandedLine.isEmpty() ) {
-            // first part without highlight
-            if ( allHighlights.front().startColumn() > firstVisibleColumn ) {
-                lineDrawer.addChunk( firstVisibleColumn,
-                                     allHighlights.front().startColumn() - 1_length, foreColor,
-                                     backColor );
-            }
+            if ( !highlights.empty() && !expandedLine.isEmpty() ) {
+                // first part without highlight
+                if ( highlights.front().startColumn() > firstVisibleColumn ) {
+                    lineDrawer.addChunk( firstVisibleColumn,
+                                         highlights.front().startColumn() - 1_length, foreColor,
+                                         backColor );
+                }
 
-            for ( const auto& match : allHighlights.matches() ) {
-                const auto matchStart = match.startColumn();
+                for ( const auto& match : highlights.matches() ) {
+                    const auto matchStart = match.startColumn();
 
-                // a part between two highlight regions
-                if ( !lineDrawer.empty() && matchStart - lineDrawer.endColumn() > 1_length ) {
-                    lineDrawer.addChunk( lineDrawer.endColumn() + 1_length, matchStart - 1_length,
+                    // a part between two highlight regions
+                    if ( !lineDrawer.empty() && matchStart - lineDrawer.endColumn() > 1_length ) {
+                        lineDrawer.addChunk( lineDrawer.endColumn() + 1_length,
+                                             matchStart - 1_length, foreColor, backColor );
+                    }
+
+                    const auto matchEnd = match.endColumn();
+                    auto matchLengthInString = match.size();
+                    if ( matchEnd >= LineColumn{ expandedLine.size() } ) {
+                        matchLengthInString = LineLength{ klogg::isize( expandedLine )
+                                                          - match.startColumn().get() };
+                    }
+                    if ( matchLengthInString > 0_length ) {
+                        lineDrawer.addChunk( match.startColumn(), matchEnd, match.foreColor(),
+                                             match.backColor() );
+                    }
+                }
+
+                // last part without highlight
+                const auto lastHighlightColumn = highlights.back().endColumn();
+                if ( lastHighlightColumn < lastVisibleColumn ) {
+                    lineDrawer.addChunk( lastHighlightColumn + 1_length, lastVisibleColumn,
                                          foreColor, backColor );
                 }
-
-                const auto matchEnd = match.endColumn();
-                auto matchLengthInString = match.size();
-                if ( matchEnd >= LineColumn{ expandedLine.size() } ) {
-                    matchLengthInString
-                        = LineLength{ klogg::isize( expandedLine ) - match.startColumn().get() };
-                }
-                if ( matchLengthInString > 0_length ) {
-                    lineDrawer.addChunk( match.startColumn(), matchEnd, match.foreColor(),
-                                         match.backColor() );
-                }
-            }
-
-            // last part without highlight
-            const auto lastHighlightColumn = allHighlights.back().endColumn();
-            if ( lastHighlightColumn < lastVisibleColumn ) {
-                lineDrawer.addChunk( lastHighlightColumn + 1_length, lastVisibleColumn, foreColor,
-                                     backColor );
-            }
-        }
-        else {
-            if ( useTextWrap_ ) {
-                lineDrawer.addChunk( 0_lcol, LineColumn{ expandedLine.size() }, foreColor,
-                                     backColor );
             }
             else {
-                lineDrawer.addChunk( firstCol_, firstCol_ + nbVisibleCols, foreColor, backColor );
+                if ( useTextWrap_ ) {
+                    lineDrawer.addChunk( 0_lcol, LineColumn{ expandedLine.size() }, foreColor,
+                                         backColor );
+                }
+                else {
+                    lineDrawer.addChunk( firstColumn, lastColumn, foreColor, backColor );
+                }
             }
+        };
+
+        if ( getNbFrozenCols() > 0_length ) {
+            // Frozen part, always starting from the first column
+            const int frozenWidthPx = static_cast<int>( getNbFrozenCols().get() ) * charWidth_;
+            const auto nbFrozenCols = getNbFrozenColsInLine( expandedLine );
+            LineDrawer frozenDrawer( backColor );
+            if ( nbFrozenCols > 0_length ) {
+                fillLineDrawer( frozenDrawer, allHighlights, 0_lcol,
+                                LineColumn{ nbFrozenCols.get() } - 1_length );
+            }
+            painter->save();
+            painter->setClipRect( xPos - ContentMarginWidth, yPos,
+                                  frozenWidthPx + ContentMarginWidth, finalLineHeight );
+            frozenDrawer.draw( painter.get(), xPos, yPos, xPos + frozenWidthPx, wrappedLineView,
+                               ContentMarginWidth );
+            painter->restore();
+
+            // Scrollable part, starting after the frozen columns
+            const auto scrolledFirstColumn
+                = LineColumn{ nbFrozenCols.get() } + LineLength{ firstCol_.get() };
+            LineDrawer scrolledDrawer( backColor );
+            fillLineDrawer( scrolledDrawer, allHighlights, scrolledFirstColumn,
+                            scrolledFirstColumn + ( nbVisibleCols - nbFrozenCols ) );
+            scrolledDrawer.draw( painter.get(), xPos + frozenWidthPx, yPos, viewport()->width(),
+                                 wrappedLineView, 0 );
         }
-        lineDrawer.draw( painter.get(), xPos, yPos, viewport()->width(), wrappedLineView,
-                         ContentMarginWidth );
+        else {
+            LineDrawer lineDrawer( backColor );
+            fillLineDrawer( lineDrawer, allHighlights, firstCol_, firstCol_ + nbVisibleCols );
+            lineDrawer.draw( painter.get(), xPos, yPos, viewport()->width(), wrappedLineView,
+                             ContentMarginWidth );
+        }
 
         if ( ( selection_.isLineSelected( lineNumber ) && selection_.isSingleLine() )
              || selection_.getPortionForLine( lineNumber ).isValid() ) {
@@ -2571,6 +2757,15 @@ void AbstractLogView::drawTextArea( QPaintDevice* paintDevice )
             break;
         }
     } // For each line
+
+    // Separator between the frozen and the scrollable columns
+    if ( isFreezeActive() ) {
+        const int separatorX = frozenSeparatorPosX() - 1;
+        auto separatorPen = QPen( palette.color( QPalette::Highlight ) );
+        separatorPen.setWidth( 2 );
+        painter->setPen( separatorPen );
+        painter->drawLine( separatorX, 0, separatorX, paintDeviceHeight );
+    }
 }
 
 // Draw the "pull to follow" bar and return a pixmap.

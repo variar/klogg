@@ -149,6 +149,20 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
         return useTextWrap_;
     }
 
+    bool isFrozenColumnsEnabled() const
+    {
+        return frozenColumnsEnabled_;
+    }
+
+    LineColumn frozenColumn() const
+    {
+        return frozenColumn_;
+    }
+
+    // Freeze the first 'column' characters of the lines, only the rest of
+    // the line is scrolled horizontally. Does not emit frozenColumnsChanged.
+    void setFrozenColumns( bool enabled, LineColumn column );
+
     void allowFollowMode( bool allow );
 
     void setSearchPattern( const RegularExpressionPattern& pattern );
@@ -242,6 +256,9 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
     void clearColorLabels();
     void highlightersChange();
 
+    // Sent when the user toggles the frozen columns or moves the separator
+    void frozenColumnsChanged( bool enabled, LineColumn column );
+
   public Q_SLOTS:
     // Makes the widget select and display the passed line.
     // Scrolling as necessary
@@ -310,6 +327,10 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
     static constexpr int OverviewWidth = 27;
     static constexpr int HookThreshold = 300;
     static constexpr int PullToFollowHookedHeight = 10;
+    // Distance in pixels at which the frozen columns separator can be grabbed
+    static constexpr int FrozenSeparatorGrabDistance = 3;
+    // Columns always left for the scrollable part when columns are frozen
+    static constexpr int MinScrollableColumns = 5;
 
     // Width of the bullet zone, including decoration
     int bulletZoneWidthPx_;
@@ -369,6 +390,13 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
     bool useTextWrap_ = false;
     LineColumn firstCol_ = 0_lcol;
 
+    // Frozen columns: columns before frozenColumn_ are not scrolled,
+    // firstCol_ is then the scroll offset of the part after them.
+    bool frozenColumnsEnabled_ = false;
+    LineColumn frozenColumn_ = 0_lcol;
+    bool frozenSeparatorDragged_ = false;
+    LineColumn frozenColumnBeforeDrag_ = 0_lcol;
+
     struct WrappedLineData {
       LineNumber lineNumber;
       size_t wrappedLineIndex;
@@ -405,6 +433,7 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
     QAction* setSelectionStartAction_;
     QAction* setSelectionEndAction_;
     QAction* saveDefaultSplitterSizesAction_;
+    QAction* freezeColumnsAction_;
     HighlightersMenu* highlightersMenu_;
     QMenu* colorLabelsMenu_;
 
@@ -442,6 +471,13 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
     LinesCount getNbVisibleLines() const;
     LinesCount getNbBottomWrappedVisibleLines() const;
     LineLength getNbVisibleCols() const;
+
+    // Frozen columns helpers, all return 0/false when frozen columns are not in use
+    bool isFreezeActive() const;
+    LineLength getNbFrozenCols() const;
+    LineLength getNbFrozenColsInLine( QStringView line ) const;
+    int frozenSeparatorPosX() const;
+    bool isOverFrozenSeparator( int xPos ) const;
 
     FilePosition convertCoordToFilePos( const QPoint& pos ) const;
     OptionalLineNumber convertCoordToLine( int yPos ) const;
